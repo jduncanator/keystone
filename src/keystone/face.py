@@ -576,6 +576,16 @@ def face_quality_score(det: FaceDetection) -> int:
     return int(max(0, min(100, round(q * 100))))
 
 
+def square_region(w: int, h: int, bbox_px: Sequence[float], padding: float, y_bias: float) -> tuple[int, int, int]:
+    x1, y1, x2, y2 = (float(v) for v in bbox_px[:4])
+    side = max(1, min(round(max(x2 - x1, y2 - y1, 1.0) * max(1.0, float(padding))), w, h))
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0 + y_bias * side
+    left = min(max(0, round(cx - side / 2.0)), w - side)
+    top = min(max(0, round(cy - side / 2.0)), h - side)
+    return left, top, side
+
+
 def crop_square_jpeg(
     image_bytes: bytes | Image.Image,
     bbox_px: Sequence[float],
@@ -593,12 +603,7 @@ def crop_square_jpeg(
     """
     img = load_image(image_bytes)
     w, h = img.size
-    x1, y1, x2, y2 = (float(v) for v in bbox_px[:4])
-    side = max(1, min(round(max(x2 - x1, y2 - y1, 1.0) * max(1.0, float(padding))), w, h))
-    cx = (x1 + x2) / 2.0
-    cy = (y1 + y2) / 2.0 + y_bias * side
-    left = min(max(0, round(cx - side / 2.0)), w - side)
-    top = min(max(0, round(cy - side / 2.0)), h - side)
+    left, top, side = square_region(w, h, bbox_px, padding, y_bias)
     crop = img.crop((left, top, left + side, top + side))
     if crop.size[0] > max_side or crop.size[1] > max_side:
         crop = crop.resize((max_side, max_side), Image.Resampling.LANCZOS)

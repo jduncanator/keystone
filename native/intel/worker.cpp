@@ -1,6 +1,7 @@
 // One camera per process. stdin carries the existing relay's FLV stream. The
 // command pipe controls the lifetime of the current decoded frame.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
+#include <libswscale/swscale.h>
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavfilter/avfilter.h>
@@ -45,12 +47,11 @@ static AVPixelFormat va_format(AVCodecContext*, const AVPixelFormat* formats) {
     return AV_PIX_FMT_NONE;
 }
 
-class Jpeg {
+class Scaler {
     Owner<AVFilterGraph, avfilter_graph_free> graph{avfilter_graph_alloc()};
     AVFilterContext *source{}, *sink{};
-    Codec encoder;
 public:
-    Jpeg(AVFrame* frame, int w, int h) {
+    Scaler(AVFrame* frame, int w, int h) {
         AVFilterContext* scale{};
         auto create = [&](AVFilterContext** context, const char* name, const std::string& args) {
             check(avfilter_graph_create_filter(context, avfilter_get_by_name(name), name,
@@ -74,6 +75,21 @@ public:
         check(avfilter_link(source, 0, scale, 0));
         check(avfilter_link(scale, 0, sink, 0));
         check(avfilter_graph_config(graph.get(), nullptr));
+    }
+    AVBufferRef* frames() const { return av_buffersink_get_hw_frames_ctx(sink); }
+    Frame scale(AVFrame* frame) {
+        check(av_buffersrc_add_frame_flags(source, frame, AV_BUFFERSRC_FLAG_KEEP_REF));
+        Frame result{av_frame_alloc()};
+        check(av_buffersink_get_frame(sink, result.get()));
+        return result;
+    }
+};
+
+class Jpeg {
+    Scaler scaler;
+    Codec encoder;
+public:
+    Jpeg(AVFrame* frame, int w, int h) : scaler(frame, w, h) {
         auto codec = avcodec_find_encoder_by_name("mjpeg_vaapi");
         if (!codec) throw std::runtime_error("mjpeg_vaapi unavailable");
         encoder.reset(avcodec_alloc_context3(codec));
@@ -81,15 +97,13 @@ public:
         encoder->height = h;
         encoder->pix_fmt = AV_PIX_FMT_VAAPI;
         encoder->time_base = {1, 1000};
-        encoder->hw_frames_ctx = av_buffer_ref(av_buffersink_get_hw_frames_ctx(sink));
+        encoder->hw_frames_ctx = av_buffer_ref(scaler.frames());
         encoder->global_quality = 85;
         check(av_opt_set_int(encoder->priv_data, "async_depth", 1, 0));
         check(avcodec_open2(encoder.get(), codec, nullptr));
     }
     Packet encode(AVFrame* frame) {
-        check(av_buffersrc_add_frame_flags(source, frame, AV_BUFFERSRC_FLAG_KEEP_REF));
-        Frame scaled{av_frame_alloc()};
-        check(av_buffersink_get_frame(sink, scaled.get()));
+        auto scaled = scaler.scale(frame);
         check(avcodec_send_frame(encoder.get(), scaled.get()));
         Packet result{av_packet_alloc()};
         check(avcodec_receive_packet(encoder.get(), result.get()));
@@ -139,11 +153,49 @@ static void reply(const void* data, size_t length) {
         throw std::runtime_error("output closed");
 }
 
+// MotionGate compares a 160x90 thumbnail. Only that thumbnail is mapped to the CPU.
+static void send_preview(Scaler& scaler, AVFrame* frame) {
+    auto small = scaler.scale(frame);
+    Frame host{av_frame_alloc()};
+    check(av_hwframe_transfer_data(host.get(), small.get(), 0));
+    std::unique_ptr<SwsContext, decltype(&sws_freeContext)> convert(
+        sws_getContext(160, 90, static_cast<AVPixelFormat>(host->format), 160, 90,
+                       AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr, nullptr), sws_freeContext);
+    if (!convert) throw std::runtime_error("motion preview conversion failed");
+    uint8_t rgb[160 * 90 * 3];
+    uint8_t* dest[] = {rgb};
+    int stride[] = {160*3};
+    check(sws_scale(convert.get(), host->data, host->linesize, 0, 90, dest, stride));
+    reply(rgb, sizeof(rgb));
+}
+
+// Keep separate, bounded encoder caches for full-frame and region requests.
+struct SnapshotEncoder {
+    std::unique_ptr<Jpeg> jpeg;
+    int width{}, height{};
+    void send(AVFrame* f, const int32_t* rect) {
+        auto [x, y, w, h, out_w, out_h] = std::array<int32_t, 6>{
+            rect[0], rect[1], rect[2], rect[3], rect[4], rect[5]};
+        if (x<0 || y<0 || w<2 || h<2 || x>f->width-w || y>f->height-h ||
+            out_w<2 || out_h<2 || out_w>w || out_h>h)
+            throw std::runtime_error("invalid snapshot geometry");
+        Frame crop{av_frame_clone(f)};
+        crop->crop_left=x; crop->crop_top=y;
+        crop->crop_right=f->width-x-w; crop->crop_bottom=f->height-y-h;
+        if (!jpeg || width!=out_w || height!=out_h) {
+            jpeg = std::make_unique<Jpeg>(f, out_w, out_h);
+            width=out_w; height=out_h;
+        }
+        auto result = jpeg->encode(crop.get());
+        reply(result->data, result->size);
+    }
+};
+
 static int run(int argc, char** argv) {
-    if (argc != 7) throw std::runtime_error("expected device, model, input size, fps, preview width, command fd");
-    int side = std::stoi(argv[3]), preview = std::stoi(argv[5]);
+    if (argc != 6) throw std::runtime_error("expected device, model, input size, fps, command fd");
+    int side = std::stoi(argv[3]);
     double interval = 1000.0 / std::stod(argv[4]);
-    FILE* commands = fdopen(std::stoi(argv[6]), "r");
+    FILE* commands = fdopen(std::stoi(argv[5]), "r");
     if (!commands) throw std::runtime_error("command pipe unavailable");
     AVFormatContext* raw_input{};
     check(avformat_open_input(&raw_input, "pipe:0", av_find_input_format("flv"), nullptr));
@@ -163,7 +215,8 @@ static int run(int argc, char** argv) {
     auto display = static_cast<AVVAAPIDeviceContext*>(device->hwctx)->display;
     ov::Core core;
     std::unique_ptr<Detector> detector;
-    std::unique_ptr<Jpeg> jpeg;
+    std::unique_ptr<Scaler> preview;
+    SnapshotEncoder full, region;
     Packet packet{av_packet_alloc()};
     Frame frame{av_frame_alloc()};
     double due = -std::numeric_limits<double>::infinity();
@@ -185,18 +238,24 @@ static int run(int argc, char** argv) {
                     width = f->width;
                     height = f->height;
                     detector.reset();
-                    int w = std::min(width, preview) & ~1;
-                    int h = std::max(2, int(std::round(double(height)*w/width/2))*2);
-                    jpeg = std::make_unique<Jpeg>(f,w,h);
+                    preview = std::make_unique<Scaler>(f, 160, 90);
+                    full = {};
+                    region = {};
                 }
                 int64_t meta[] = {pts,width,height};
                 reply(meta,sizeof(meta));
-                auto image = jpeg->encode(f);
-                reply(image->data,image->size);
+                send_preview(*preview, f);
                 for (;;) {
                     int command = fgetc(commands);
                     if (command == EOF) return 0;
                     if (command == 'N') break;
+                    if (command == 'J') {
+                        int32_t rect[6];
+                        if (fread(rect, sizeof(rect), 1, commands) != 1) return 0;
+                        auto& target = rect[2] == width && rect[3] == height ? full : region;
+                        target.send(f, rect);
+                        continue;
+                    }
                     if (command != 'I') throw std::runtime_error("unknown command");
                     if (!detector) detector = std::make_unique<Detector>(core,display,argv[2],width,height,side);
                     auto output = detector->run(f,display);

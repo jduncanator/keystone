@@ -19,6 +19,7 @@ from PIL import Image
 
 from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS
 from .aiport_motion import MATCH_GATE, Kinematics, box_geometry, min_cost_matching, prior_for
+from .aiport_snapshots import SurfaceSnapshot, best_frame
 from .brand import USER_AGENT
 from .color import (
     appearance_signature,
@@ -163,7 +164,9 @@ def _frame_edges(box: tuple[float, float, float, float]) -> set[tuple[str, int]]
     return edges
 
 
-def _decode_rgb(frame_bytes: bytes) -> Image.Image | None:
+def _decode_rgb(frame_bytes: bytes | SurfaceSnapshot) -> Image.Image | None:
+    if isinstance(frame_bytes, SurfaceSnapshot):
+        return frame_bytes.preview
     if not frame_bytes:
         return None
     try:
@@ -460,7 +463,10 @@ class MotionGate:
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
             thumb = img.resize((160, 90), Image.Resampling.BILINEAR)
-            gray = np.asarray(thumb.convert("L"), dtype=np.float32)
+        return self.has_motion_preview(thumb)
+
+    def has_motion_preview(self, thumb: Image.Image) -> bool:
+        gray = np.asarray(thumb.convert("L"), dtype=np.float32)
         # Sample the perimeter so a close, colorful object in the middle of the frame
         # cannot by itself look like the camera switched out of monochrome IR.
         rgb = np.asarray(thumb.convert("RGB"))
@@ -955,7 +961,7 @@ class _Track:
     best_stream_ms: int = 0
     best_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
     best_box_1000: tuple[int, int, int, int] = (0, 0, 1000, 1000)
-    best_frame_bytes: bytes = b""
+    best_frame_bytes: bytes | SurfaceSnapshot = b""
     color_wall_ms: int | None = None
     color: tuple[str, int] | None = None
     anchor_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
@@ -1581,7 +1587,7 @@ class SmartDetectTracker:
         self,
         filtered: list[tuple[Detection, list[int]]],
         matches: dict[int, int],
-        frame_bytes: bytes,
+        frame_bytes: bytes | SurfaceSnapshot,
         wall_ms: int,
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None,
     ) -> set[int]:
@@ -1685,7 +1691,7 @@ class SmartDetectTracker:
     def update(
         self,
         detections: list[Detection],
-        frame_bytes: bytes,
+        frame_bytes: bytes | SurfaceSnapshot,
         *,
         wall_ms: int,
         stream_ms: int,
@@ -1788,7 +1794,7 @@ class SmartDetectTracker:
                             tr.best_stream_ms = stream_ms
                             tr.best_box_norm = det.box_norm
                             tr.best_box_1000 = det.box_1000
-                            tr.best_frame_bytes = frame_bytes
+                            tr.best_frame_bytes = best_frame(frame_bytes, tr.best_box_norm)
                             tr.reset_geometry()
                             tr.reset_face()
                             self._observe_geometry(tr, wall_ms)
@@ -1861,7 +1867,7 @@ class SmartDetectTracker:
                     tr.best_stream_ms = stream_ms
                     tr.best_box_norm = det.box_norm
                     tr.best_box_1000 = det.box_1000
-                    tr.best_frame_bytes = frame_bytes
+                    tr.best_frame_bytes = best_frame(frame_bytes, tr.best_box_norm)
                 matched_tids.add(best_tid)
             else:
                 if (
@@ -1895,7 +1901,7 @@ class SmartDetectTracker:
                     best_stream_ms=stream_ms,
                     best_box_norm=det.box_norm,
                     best_box_1000=det.box_1000,
-                    best_frame_bytes=frame_bytes,
+                    best_frame_bytes=best_frame(frame_bytes, det.box_norm),
                     anchor_box_norm=det.box_norm,
                     last_moved_ms=wall_ms,
                     first_box_norm=det.box_norm,
@@ -2205,7 +2211,7 @@ class SmartDetectTracker:
         self,
         tracks: list[_Track],
         matched_tids: set[int],
-        frame_bytes: bytes,
+        frame_bytes: bytes | SurfaceSnapshot,
         *,
         wall_ms: int,
         stream_ms: int,
@@ -2225,7 +2231,7 @@ class SmartDetectTracker:
                 tr.best_stream_ms = stream_ms
                 tr.best_box_norm = tr.box_norm
                 tr.best_box_1000 = tr.box_1000
-                tr.best_frame_bytes = frame_bytes
+                tr.best_frame_bytes = best_frame(frame_bytes, tr.best_box_norm)
             else:
                 tr.best_conf = 0.0
                 tr.best_wall_ms = wall_ms
@@ -2260,15 +2266,22 @@ class SmartDetectTracker:
         for tr in ranked:
             if not tr.best_frame_bytes:
                 continue
-            crop_bytes, cw, ch = crop_detection_jpeg(tr.best_frame_bytes, tr.best_box_norm)
             fname = f"smartdetectsnap_zone_{tr.tracker_id}_{tr.best_wall_ms}.jpg"
-            self.snapshots.put(fname, crop_bytes)
+            image = tr.best_frame_bytes
+            if isinstance(image, SurfaceSnapshot):
+                cw, ch = image.publish(fname, tr.best_box_norm, self.snapshots.put)
+            else:
+                crop_bytes, cw, ch = crop_detection_jpeg(image, tr.best_box_norm)
+                self.snapshots.put(fname, crop_bytes)
 
             if not full_fov_name:
                 full_fov_name = f"smartdetectsnap_zone_fullfov_{tr.tracker_id}_{tr.best_wall_ms}.jpg"
-                self.snapshots.put(full_fov_name, tr.best_frame_bytes)
-                with Image.open(BytesIO(tr.best_frame_bytes)) as full_img:
-                    full_fov_w, full_fov_h = full_img.size
+                if isinstance(image, SurfaceSnapshot):
+                    full_fov_w, full_fov_h = image.publish(full_fov_name, None, self.snapshots.put)
+                else:
+                    self.snapshots.put(full_fov_name, image)
+                    with Image.open(BytesIO(image)) as full_img:
+                        full_fov_w, full_fov_h = full_img.size
 
             conf_int = max(1, min(99, round(tr.best_conf * 100)))
             x, y, bw, bh = tr.best_box_1000
