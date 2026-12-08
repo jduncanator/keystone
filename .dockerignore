@@ -19,3 +19,6 @@
 !src/**
 **/__pycache__/
 **/*.pyc
+!native/
+!native/intel/
+!native/intel/**
