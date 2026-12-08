@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
+#include "yolox_postprocess.hpp"
 #include <openvino/openvino.hpp>
 #include <openvino/core/preprocess/pre_post_process.hpp>
 #include <openvino/runtime/intel_gpu/ocl/va.hpp>
@@ -113,11 +114,18 @@ public:
 
 class Detector {
     ov::intel_gpu::ocl::VAContext context;
+    YoloPostprocess postprocess;
     ov::InferRequest infer;
 public:
-    Detector(ov::Core& core, VADisplay display, const char* model_path, int w, int h, int side)
-        : context(core, display) {
+    Detector(ov::Core& core, VADisplay display, const char* model_path, int w, int h, int side,
+             float confidence, float iou, const ClassGroups& groups)
+        : context(core, display),
+          postprocess(cl::Context(context.get(), true), side, w, h, confidence, iou, groups) {
         auto model = core.read_model(model_path);
+        ov::Shape shape{1, static_cast<size_t>(postprocess.count()), yolo_columns};
+        if (model->get_output_size() != 1 || !model->output().get_partial_shape().compatible(shape)
+            || model->output().get_element_type() != ov::element::f32)
+            throw std::runtime_error("Unexpected YOLOX output shape or type");
         ov::preprocess::PrePostProcessor build(model);
         auto& input = build.input();
         input.tensor().set_element_type(ov::element::u8).set_spatial_static_shape(h, w)
@@ -132,8 +140,9 @@ public:
             .convert_element_type(ov::element::f32)
             .pad({0,0,0,0}, {0,side-rh,side-rw,0}, 114.f, ov::preprocess::PaddingMode::CONSTANT);
         infer = core.compile_model(build.build(), context).create_infer_request();
+        infer.set_output_tensor(context.create_tensor(ov::element::f32, shape, postprocess.tensor_buffer()));
     }
-    ov::Tensor run(AVFrame* f, VADisplay display) {
+    const std::vector<YoloBox>& run(AVFrame* f, VADisplay display) {
         auto surface = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(f->data[3]));
         if (vaSyncSurface(display, surface) != VA_STATUS_SUCCESS)
             throw std::runtime_error("VA surface synchronization failed");
@@ -141,7 +150,7 @@ public:
         infer.set_input_tensor(0, y);
         infer.set_input_tensor(1, uv);
         infer.infer();
-        return infer.get_output_tensor();
+        return postprocess.run();
     }
 };
 
@@ -149,7 +158,7 @@ static void reply(const void* data, size_t length) {
     if (length > 64*1024*1024) throw std::runtime_error("response too large");
     uint32_t size = length;
     if (fwrite(&size, sizeof(size), 1, stdout) != 1 ||
-        fwrite(data, 1, length, stdout) != length || fflush(stdout))
+        (length && fwrite(data, 1, length, stdout) != length) || fflush(stdout))
         throw std::runtime_error("output closed");
 }
 
@@ -192,7 +201,13 @@ struct SnapshotEncoder {
 };
 
 static int run(int argc, char** argv) {
-    if (argc != 6) throw std::runtime_error("expected device, model, input size, fps, command fd");
+    if (argc != 9) throw std::runtime_error("expected device, model, input size, fps, command fd, confidence, IoU, class groups");
+    float confidence = std::stof(argv[6]), iou = std::stof(argv[7]);
+    std::string group_string = argv[8];
+    if (group_string.size() != yolo_classes || group_string.find_first_not_of("0123") != std::string::npos)
+        throw std::runtime_error("invalid YOLOX class groups");
+    ClassGroups groups{};
+    std::transform(group_string.begin(), group_string.end(), groups.begin(), [](char c) { return c - '0'; });
     int side = std::stoi(argv[3]);
     double interval = 1000.0 / std::stod(argv[4]);
     FILE* commands = fdopen(std::stoi(argv[5]), "r");
@@ -257,9 +272,11 @@ static int run(int argc, char** argv) {
                         continue;
                     }
                     if (command != 'I') throw std::runtime_error("unknown command");
-                    if (!detector) detector = std::make_unique<Detector>(core,display,argv[2],width,height,side);
-                    auto output = detector->run(f,display);
-                    reply(output.data<const float>(), output.get_byte_size());
+                    if (!detector)
+                        detector = std::make_unique<Detector>(core, display, argv[2], width, height, side,
+                                                              confidence, iou, groups);
+                    const auto& output = detector->run(f, display);
+                    reply(output.data(), output.size() * sizeof(YoloBox));
                 }
             }
             if (rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) check(rc);
@@ -271,5 +288,9 @@ static int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try { return run(argc, argv); }
+    catch (const cl::Error& e) {
+        std::cerr << e.what() << " (OpenCL " << e.err() << ")\n";
+        return 1;
+    }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

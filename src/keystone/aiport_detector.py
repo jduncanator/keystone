@@ -125,6 +125,26 @@ class Detection:
     plate: PlateDetection | None = None
 
 
+def yolox_class_groups() -> str:
+    """Class-to-suppression-group map sent to the Intel worker, with zero for unsupported classes."""
+    group_ids = {name: i for i, name in enumerate(("person", "vehicle", "animal"), start=1)}
+    groups = {class_id: group_ids[name] for class_id, (name, _) in _COCO_TO_PROTECT.items()}
+    return "".join(str(groups.get(class_id, 0)) for class_id in range(80))
+
+
+def yolox_detection(
+    class_id: int, confidence: float, box: tuple[float, float, float, float], width: int, height: int,
+) -> Detection:
+    x1, y1, x2, y2 = box
+    nx1, ny1, nx2, ny2 = x1 / width, y1 / height, x2 / width, y2 / height
+    box_1000 = (
+        int(round(nx1 * 1000)), int(round(ny1 * 1000)),
+        max(1, int(round((nx2 - nx1) * 1000))), max(1, int(round((ny2 - ny1) * 1000))),
+    )
+    object_type, vehicle_type = _COCO_TO_PROTECT[class_id]
+    return Detection(object_type, confidence, box_1000, (nx1, ny1, nx2, ny2), vehicle_type)
+
+
 def _iou_norm(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     x1 = max(a[0], b[0])
     y1 = max(a[1], b[1])
@@ -181,7 +201,8 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> lis
         return []
     x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
     areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
-    order = scores.argsort()[::-1]
+    # Break equal scores by preferring the later candidate on both detector backends.
+    order = scores.argsort(kind="stable")[::-1]
     keep: list[int] = []
     while order.size > 0:
         i = int(order[0])
@@ -353,7 +374,7 @@ class YoloxDetector:
         # instead of silently discarding small/distant objects.
         min_side_px = _MIN_BOX_PX_AT_REF_WIDTH * min(1.0, orig_w / _REF_ANALYZE_WIDTH)
 
-        for obj_type, indices in grouped.items():
+        for indices in grouped.values():
             idx_arr = np.array(indices, dtype=np.int64)
             keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)
             for k in keep:
@@ -361,23 +382,9 @@ class YoloxDetector:
                 bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
                 if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
                     continue
-                nx1, ny1, nx2, ny2 = bx1 / orig_w, by1 / orig_h, bx2 / orig_w, by2 / orig_h
-                box_1000 = (
-                    int(round(nx1 * 1000.0)),
-                    int(round(ny1 * 1000.0)),
-                    max(1, int(round((nx2 - nx1) * 1000.0))),
-                    max(1, int(round((ny2 - ny1) * 1000.0))),
-                )
-                _, vtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
-                out.append(
-                    Detection(
-                        object_type=obj_type,
-                        confidence=float(scores_f[orig_idx]),
-                        box_1000=box_1000,
-                        box_norm=(nx1, ny1, nx2, ny2),
-                        vehicle_type=vtype,
-                    )
-                )
+                out.append(yolox_detection(
+                    int(cls_f[orig_idx]), float(scores_f[orig_idx]), (bx1, by1, bx2, by2), orig_w, orig_h,
+                ))
         return out
 
 
