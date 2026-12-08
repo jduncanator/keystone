@@ -71,6 +71,7 @@ from .aiport_flv import (
     terminate_process,
 )
 from .aiport_package import DFinePackageDetector, PackageCameraState
+from .aiport_snapshots import SurfaceSnapshot
 from .auth import (
     AuthRateLimiter,
     hash_password_sync,
@@ -233,6 +234,7 @@ class PairedCameraState:
     analyzer_task: asyncio.Task[None] | None = None
     tracker: SmartDetectTracker | None = None
     stream_requested_at: float = field(default_factory=time.monotonic)
+    surface: IntelSurface | None = None
     latest_frame: bytes = b""
     latest_frame_at: float = 0.0  # monotonic seconds when the analyzer stored latest_frame
     snapshot_frames: AnalyzerSnapshotFrames | None = None  # running analyzer's snapshot_max_width output
@@ -2482,11 +2484,13 @@ class AiPortService:
                 cam, uri_scoped = self._resolve_uri_camera(uri)
                 if cam is None and not uri_scoped:
                     if what == "snapshot":
-                        cam = next((c for c in self._cameras.values() if c.latest_frame), None)
+                        cam = next((c for c in self._cameras.values() if c.latest_frame or c.surface), None)
                     elif what == "smartDetectZoneSnapshot" and len(self._cameras) == 1:
                         cam = next(iter(self._cameras.values()))
             if cam is not None:
-                if what == "snapshot" and quality == "max":
+                if cam.surface is not None:
+                    jpeg_bytes = await cam.surface.live_snapshot()
+                elif what == "snapshot" and quality == "max":
                     jpeg_bytes = await self._max_snapshot(cam)
                 else:
                     jpeg_bytes = cam.latest_frame
@@ -3422,6 +3426,10 @@ class AiPortService:
     ) -> list[Detection]:
         detections = await surface.detect() if surface is not None else await self.detector.detect(frame)
         if "animal" in cam.enabled_types and cam.tracker is not None:
+            if surface is not None and self.config.aiport.animal_clip_verify and any(
+                d.object_type == "animal" for d in detections
+            ):
+                frame = await surface.full_image(self.config.aiport.analyze_max_width)
             return await self.animal_verifier.filter(
                 frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
             )
@@ -3505,7 +3513,7 @@ class AiPortService:
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
                 if surface is not None:
                     args = ["keystone-intel-worker", vaapi_device, str(self.detector.model_path),
-                            str(self.detector.input_size), str(detect_fps), str(snapshot_width or analyze_width),
+                            str(self.detector.input_size), str(detect_fps),
                             str(surface.command_fd)]
                     pass_fds = (surface.command_fd,)
                 proc = await asyncio.create_subprocess_exec(
@@ -3553,7 +3561,8 @@ class AiPortService:
                         buf.extend(chunk)
                         frames = iter_jpeg_frames(buf)
                     else:
-                        frames = (chunk,)
+                        cam.surface = surface
+                        frames = (b"",)
                         if camera_clock is not None:
                             camera_clock.frame_times.put_nowait(surface.pts_ms)
                     for frame in frames:
@@ -3613,7 +3622,8 @@ class AiPortService:
                                 read_clock_epoch = object()
                                 read_clock_offset_ms = wall_offset_ms
                             clock_epoch = read_clock_epoch
-                        has_motion = motion_gate.has_motion(frame)
+                        has_motion = (motion_gate.has_motion_preview(surface.preview)
+                                      if surface is not None else motion_gate.has_motion(frame))
                         if not baseline_seeded:
                             baseline_seeded = True
                             last_forced_infer = now_mono
@@ -3639,9 +3649,19 @@ class AiPortService:
                             faces = None
                             has_vehicle = False
                             snapshot_frame = frame
+                            evidence = None
+                            if surface is not None:
+                                evidence = SurfaceSnapshot(surface.preview, surface.width, surface.height,
+                                                           snapshot_width or analyze_width)
+                                snapshot_frame = evidence
                             if should_infer:
                                 last_forced_infer = now_mono
                                 dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, surface)
+                                if surface is not None and (
+                                    (self.native_faces_enabled and "face" in cam.enabled_types)
+                                    or self._package_enabled_for(cam) or self._lpr_ready_for(cam)
+                                ):
+                                    frame = await surface.full_image(analyze_width)
                                 faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
@@ -3682,6 +3702,8 @@ class AiPortService:
                                 box_foreground_fn=motion_gate.box_has_foreground,
                                 faces=faces,
                             )
+                            if evidence is not None:
+                                await evidence.capture(surface.jpeg, self.snapshots.put)
                             if should_infer:
                                 self._update_package_person_state(cam, dets, now_mono)
                             for ev_payload in events:
@@ -3721,6 +3743,7 @@ class AiPortService:
                     )
                 cam.hwaccel_backend = None
                 if surface is not None:
+                    cam.surface = None
                     surface.close()
                 if local is not None:
                     local.close()
