@@ -2,7 +2,6 @@ import asyncio
 import os
 import struct
 
-import numpy as np
 import pytest
 
 from keystone.aiport_detector import YoloxDetector
@@ -21,10 +20,8 @@ async def test_surface_sample_stays_current_through_inference(tmp_path):
     model = detector(tmp_path)
     surface = IntelSurface(model)
     reader = surface.reader = asyncio.StreamReader()
-    shape = (1, sum((model.input_size // s) ** 2 for s in (8, 16, 32)), 85)
-    raw = np.zeros(shape, np.float32)
     reader.feed_data(blob(struct.pack("<qqq", 1234, 1920, 1080)) + blob(bytes(160*90*3)))
-    reader.feed_data(blob(raw.tobytes()) + blob(struct.pack("<qqq", 2234, 1920, 1080)) + blob(bytes(160*90*3)))
+    reader.feed_data(blob(b"") + blob(struct.pack("<qqq", 2234, 1920, 1080)) + blob(bytes(160*90*3)))
     try:
         assert (await surface.read(reader)).size == (160, 90)
         assert surface.pts_ms == 1234
@@ -32,6 +29,21 @@ async def test_surface_sample_stays_current_through_inference(tmp_path):
         assert (await surface.read(reader)).size == (160, 90)
         assert surface.pts_ms == 2234
         assert os.read(surface.command_fd, 2) == b"IN"
+    finally:
+        surface.close()
+
+
+async def test_compact_detections_keep_protect_coordinates_and_vehicle_type(tmp_path):
+    surface = IntelSurface(detector(tmp_path))
+    surface.width, surface.height = 1920, 1080
+    surface.reader = asyncio.StreamReader()
+    surface.reader.feed_data(blob(struct.pack("<5fi", 816, 504, 1200, 696, 0.765, 2)))
+    try:
+        (detection,) = await surface.detect()
+        assert detection.object_type == "vehicle"
+        assert detection.vehicle_type == "car"
+        assert detection.box_1000 == (425, 467, 200, 178)
+        assert detection.confidence == pytest.approx(0.765)
     finally:
         surface.close()
 
@@ -101,8 +113,9 @@ async def test_hardware_decode_infer_and_region_encode(tmp_path):
     try:
         with clip.open("rb") as source:
             proc = await asyncio.create_subprocess_exec(
-                worker, os.getenv("KEYSTONE_TEST_VA_DEVICE", "/dev/dri/renderD128"), model_path,
-                "640", "1", str(surface.command_fd), pass_fds=(surface.command_fd,), stdin=source,
+                *surface.worker_args(os.getenv("KEYSTONE_TEST_VA_DEVICE", "/dev/dri/renderD128"), 1,
+                                     model_path=model_path),
+                pass_fds=(surface.command_fd,), stdin=source,
                 stdout=asyncio.subprocess.PIPE,
             )
         try:

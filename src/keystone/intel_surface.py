@@ -5,10 +5,9 @@ import asyncio
 import os
 import struct
 
-import numpy as np
 from PIL import Image
 
-from .aiport_detector import Detection, YoloxDetector
+from .aiport_detector import Detection, YoloxDetector, yolox_class_groups, yolox_detection
 from .aiport_snapshots import Region, full_region
 from .brand import env_var
 from .config import AccelerationConfig
@@ -22,6 +21,8 @@ def surface_enabled(accel: AccelerationConfig, variant: str) -> bool:
         and not forces_cpu(accel, f"aiport:{variant}")
     )
 
+
+_DETECTION_RECORD = struct.Struct("<5fi")
 
 
 class IntelSurface:
@@ -42,9 +43,9 @@ class IntelSurface:
         os.close(self._write_fd)
 
     @staticmethod
-    async def _blob(reader: asyncio.StreamReader, limit: int) -> bytes:
+    async def _blob(reader: asyncio.StreamReader, limit: int, *, allow_empty: bool = False) -> bytes:
         size, = struct.unpack("<I", await reader.readexactly(4))
-        if not 0 < size <= limit:
+        if size > limit or (size == 0 and not allow_empty):
             raise ValueError("Invalid Intel analyzer response size")
         return await reader.readexactly(size)
 
@@ -82,11 +83,20 @@ class IntelSurface:
         async with asyncio.timeout(10):
             return await self._blob(self.reader, 64 << 20)
 
+    def worker_args(self, vaapi_device: str, fps: float, *, model_path: str | None = None) -> list[str]:
+        detector = self.detector
+        return [
+            "keystone-intel-worker", vaapi_device, model_path or str(detector.model_path),
+            str(detector.input_size), str(fps), str(self.command_fd),
+            str(detector.confidence_threshold), str(detector.nms_threshold), yolox_class_groups(),
+        ]
+
     async def detect(self) -> list[Detection]:
         os.write(self._write_fd, b"I")
         count = sum((self.detector.input_size // stride) ** 2 for stride in (8, 16, 32))
-        size = count * 85 * 4
         async with asyncio.timeout(90):
-            data = await self._blob(self.reader, size)
-        output = np.frombuffer(data, dtype="<f4").reshape(1, count, 85)
-        return await asyncio.to_thread(self.detector.decode_predictions, output, self.width, self.height)
+            data = await self._blob(self.reader, count * _DETECTION_RECORD.size, allow_empty=True)
+        return [
+            yolox_detection(class_id, score, (x1, y1, x2, y2), self.width, self.height)
+            for x1, y1, x2, y2, score, class_id in _DETECTION_RECORD.iter_unpack(data)
+        ]

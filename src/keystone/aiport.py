@@ -3512,9 +3512,7 @@ class AiPortService:
                         args = camera_clock.ffmpeg_args(args, write_fd)
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
                 if surface is not None:
-                    args = ["keystone-intel-worker", vaapi_device, str(self.detector.model_path),
-                            str(self.detector.input_size), str(detect_fps),
-                            str(surface.command_fd)]
+                    args = surface.worker_args(vaapi_device, detect_fps)
                     pass_fds = (surface.command_fd,)
                 proc = await asyncio.create_subprocess_exec(
                     *args,
