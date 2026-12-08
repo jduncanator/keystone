@@ -51,6 +51,7 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility \
 
 FROM runtime AS intel
 RUN --mount=type=bind,source=docker/install-intel.sh,target=/tmp/install-intel.sh \
+    --mount=type=bind,source=native/intel,target=/tmp/intel-src \
     sh /tmp/install-intel.sh
 
 # Keep the published multi-architecture image CPU-only.

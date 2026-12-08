@@ -252,7 +252,7 @@ class YoloxDetector:
                 return
             await asyncio.to_thread(self._load_sync)
 
-    def _load_sync(self) -> None:
+    def ensure_model(self) -> None:
         self.model_dir.mkdir(parents=True, exist_ok=True)
         if not self.model_path.is_file():
             if not self.auto_download:
@@ -260,6 +260,8 @@ class YoloxDetector:
             LOG.info("Downloading Apache-2.0 %s ONNX model -> %s", self.variant, self.model_path)
             _download_verified(self.url, self.model_path, YOLOX_SHA256[self.variant])
 
+    def _load_sync(self) -> None:
+        self.ensure_model()
         self._session, _ = create_onnx_session(
             self.model_path,
             threads=self.threads,
@@ -304,6 +306,10 @@ class YoloxDetector:
         blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None, ...])
 
         raw = self._session.run(None, {self._input_name: blob})[0]
+        return self.decode_predictions(raw, orig_w, orig_h)
+
+    def decode_predictions(self, raw: np.ndarray, orig_w: int, orig_h: int) -> list[Detection]:
+        ratio = self.input_size / max(orig_w, orig_h)
         preds = raw.copy()
         preds[..., :2] = (preds[..., :2] + self._grids) * self._strides
         preds[..., 2:4] = np.exp(np.clip(preds[..., 2:4], -10.0, 10.0)) * self._strides

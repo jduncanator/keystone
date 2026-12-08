@@ -57,3 +57,13 @@ print(*requirements, sep="\n")
 PY
 pip uninstall -y onnxruntime
 pip install --no-cache-dir -r "$temp_dir/openvino-requirements.txt"
+
+if [ -d /tmp/intel-src ]; then
+    apt-get update
+    apt-get install -y --no-install-recommends cmake g++ pkg-config libavformat-dev libavcodec-dev libavfilter-dev libva-dev opencl-headers ocl-icd-opencl-dev
+    ov_dir=$(python3 -c 'import pathlib, openvino; print(pathlib.Path(openvino.__file__).parent / "cmake")')
+    cmake -S /tmp/intel-src -B "$temp_dir/build" -DOpenVINO_DIR="$ov_dir" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$temp_dir/build" -j2
+    cmake --install "$temp_dir/build"
+    rm -rf /var/lib/apt/lists/*
+fi

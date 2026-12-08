@@ -45,6 +45,7 @@ USER keystone
 FROM runtime AS intel
 USER root
 RUN --mount=type=bind,source=docker/install-intel.sh,target=/tmp/install-intel.sh \
+    --mount=type=bind,source=native/intel,target=/tmp/intel-src \
     sh /tmp/install-intel.sh
 USER keystone
 

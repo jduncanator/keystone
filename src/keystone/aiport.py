@@ -86,6 +86,7 @@ from .face import DetectedFace, FaceRecognizer
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
+from .intel_surface import IntelSurface, surface_enabled
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .onvif_substream import discover_onvif_substream
@@ -1174,7 +1175,10 @@ class AiPortService:
             LOG.warning("%s", decode_warning)
 
         # Warm YOLOX detector upfront so pairing a camera emits smart events immediately
-        await self.detector.prepare()
+        if surface_enabled(self.config.acceleration, self.config.aiport.detector_variant):
+            await asyncio.to_thread(self.detector.ensure_model)
+        else:
+            await self.detector.prepare()
 
         # Scrub any legacy persisted paired_cameras (Protect re-sends fresh RTSP URLs via runAllStreams)
         if "paired_cameras" in self.store.state:
@@ -3414,8 +3418,9 @@ class AiPortService:
 
     async def _detect_objects(
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
+        surface: IntelSurface | None = None,
     ) -> list[Detection]:
-        detections = await self.detector.detect(frame)
+        detections = await surface.detect() if surface is not None else await self.detector.detect(frame)
         if "animal" in cam.enabled_types and cam.tracker is not None:
             return await self.animal_verifier.filter(
                 frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
@@ -3424,6 +3429,7 @@ class AiPortService:
 
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
+        allow_surface = surface_enabled(self.config.acceleration, self.config.aiport.detector_variant)
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
@@ -3450,6 +3456,7 @@ class AiPortService:
             hwaccel, vaapi_device = await self._analyzer_hwaccel(cam)
             relay = self._local_flv_relay(cam)
             local = relay.subscribe_local() if relay is not None else None
+            surface = None
             feeder = None
             frames_this_run = 0
             stderr_task = None
@@ -3463,7 +3470,9 @@ class AiPortService:
             rc = None
             read_started_at = None
             try:
-                if snapshot_width:
+                if allow_surface and local is not None and vaapi_device and hwaccel == "vaapi":
+                    surface = IntelSurface(self.detector)
+                if snapshot_width and surface is None:
                     snapshot_frames = cam.snapshot_frames = AnalyzerSnapshotFrames()
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
@@ -3481,7 +3490,9 @@ class AiPortService:
                 )
                 if use_camera_clock and time.monotonic() >= camera_clock_retry_at:
                     camera_clock = CameraClock()
-                    if local is not None:
+                    if surface is not None:
+                        pass  # The worker returns PTS alongside the corresponding frame.
+                    elif local is not None:
                         # The FPS filter starts at the first input PTS, including a mid-stream
                         # GOP. Keep those absolute media timestamps for the upstream probe.
                         args.insert(1, "-copyts")
@@ -3492,6 +3503,11 @@ class AiPortService:
                         probe_fds = (write_fd,)
                         args = camera_clock.ffmpeg_args(args, write_fd)
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
+                if surface is not None:
+                    args = ["keystone-intel-worker", vaapi_device, str(self.detector.model_path),
+                            str(self.detector.input_size), str(detect_fps), str(snapshot_width or analyze_width),
+                            str(surface.command_fd)]
+                    pass_fds = (surface.command_fd,)
                 proc = await asyncio.create_subprocess_exec(
                     *args,
                     stdin=asyncio.subprocess.PIPE if local is not None else None,
@@ -3514,8 +3530,10 @@ class AiPortService:
                     )
                     probe_task = asyncio.create_task(camera_clock.read_probe(probe_stream, cam.device_id))
                 assert proc.stdout is not None
+                if surface is not None:
+                    surface.reader = proc.stdout
                 if (stderr := getattr(proc, "stderr", None)) is not None:
-                    read_stderr = camera_clock.read_stderr if camera_clock else _stderr_tail
+                    read_stderr = camera_clock.read_stderr if camera_clock and surface is None else _stderr_tail
                     stderr_task = asyncio.create_task(read_stderr(stderr))
                 buf = bytearray()
                 last_forced_infer = 0.0
@@ -3524,16 +3542,23 @@ class AiPortService:
 
                 while self._cameras.get(cam.device_id) is cam:
                     read_started_at = time.monotonic()
-                    chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
+                    read = surface.read(proc.stdout) if surface is not None else proc.stdout.read(65536)
+                    chunk = await asyncio.wait_for(read, timeout=30.0)
                     if not chunk:
                         rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                         break
                     read_wait_ms += (time.monotonic() - read_started_at) * 1000
                     read_started_at = None
-                    buf.extend(chunk)
-                    for frame in iter_jpeg_frames(buf):
+                    if surface is None:
+                        buf.extend(chunk)
+                        frames = iter_jpeg_frames(buf)
+                    else:
+                        frames = (chunk,)
+                        if camera_clock is not None:
+                            camera_clock.frame_times.put_nowait(surface.pts_ms)
+                    for frame in frames:
                         if frames_this_run == 0:
-                            cam.hwaccel_backend = hwaccel
+                            cam.hwaccel_backend = "vaapi-surface" if surface is not None else hwaccel
                             retrying_videotoolbox_format = False
                             if camera_clock is not None and camera_clock_retry_at:
                                 LOG.info("AI Port camera clock startup recovered camSuffix=%s", cam.device_id[-4:])
@@ -3593,7 +3618,7 @@ class AiPortService:
                             baseline_seeded = True
                             last_forced_infer = now_mono
                             with self._live_detection():
-                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, surface)
                             cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
                             continue
 
@@ -3616,7 +3641,7 @@ class AiPortService:
                             snapshot_frame = frame
                             if should_infer:
                                 last_forced_infer = now_mono
-                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, surface)
                                 faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
@@ -3695,6 +3720,8 @@ class AiPortService:
                         read_started_at if read_started_at is not None else time.monotonic()
                     )
                 cam.hwaccel_backend = None
+                if surface is not None:
+                    surface.close()
                 if local is not None:
                     local.close()
                 for fd in probe_fds:
@@ -3717,6 +3744,11 @@ class AiPortService:
 
             if self._cameras.get(cam.device_id) is not cam:
                 break
+            if surface is not None and not (local and local.source_ended):
+                allow_surface = False
+                LOG.warning("Intel surface analyzer stopped for %s, retrying with FFmpeg: %s",
+                            cam.device_id, redact_credentials(failure)[-512:])
+                continue
             # The relay fed this hardware decoder, which produced no frame: it fell behind until
             # its queue overflowed, or it timed out while live video kept arriving. Either way the
             # network is fine. A cached GOP alone does not count: the camera's video may have stalled.
